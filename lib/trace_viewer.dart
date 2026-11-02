@@ -145,8 +145,11 @@ class SpanCollection extends Iterable<Span> {
     );
   }
 
-  Iterable<Span> getChildren(String parentSpanId) {
-    return _childSpans[parentSpanId] ?? [];
+  Iterable<Span> getChildren(String parentSpanId, {String? traceId}) {
+    final children = _childSpans[parentSpanId] ?? const <Span>[];
+    return traceId == null
+        ? children
+        : children.where((span) => span.traceId == traceId);
   }
 
   void clear() {
@@ -168,11 +171,15 @@ class TraceViewer extends StatelessWidget {
     required this.spans,
     this.filterNames,
     this.filterParent,
+    this.filterTraceId,
+    this.ancestorSpanKeys = const {},
     required this.depth,
   });
 
   final Set<String>? filterNames;
   final String? filterParent;
+  final String? filterTraceId;
+  final Set<String> ancestorSpanKeys;
   final SpanCollection spans;
   final int depth;
 
@@ -198,7 +205,10 @@ class TraceViewer extends StatelessWidget {
     for (final node
         in filterParent == null
             ? spans.getRootSpans()
-            : spans.getChildren(filterParent!)) {
+            : spans.getChildren(filterParent!, traceId: filterTraceId)) {
+      if (ancestorSpanKeys.contains(SpanCollection._spanKey(node))) {
+        continue;
+      }
       if (filterNames == null || filterNames!.contains(node.name)) {
         children.add(
           SpanTreeNodeViewer(
@@ -207,6 +217,7 @@ class TraceViewer extends StatelessWidget {
             start: start,
             end: end,
             depth: depth,
+            ancestorSpanKeys: ancestorSpanKeys,
           ),
         );
       }
@@ -224,6 +235,7 @@ class SpanTreeNodeViewer extends StatefulWidget {
     required this.start,
     required this.end,
     required this.depth,
+    this.ancestorSpanKeys = const {},
   });
 
   final SpanCollection spans;
@@ -231,6 +243,7 @@ class SpanTreeNodeViewer extends StatefulWidget {
   final int start;
   final int end;
   final int depth;
+  final Set<String> ancestorSpanKeys;
 
   @override
   State<StatefulWidget> createState() {
@@ -363,7 +376,18 @@ class _SpanTreeNodeViewer extends State<SpanTreeNodeViewer> {
                         padding: const EdgeInsets.only(right: 10),
                         child:
                             (widget.spans
-                                .getChildren(widget.node.spanId)
+                                .getChildren(
+                                  widget.node.spanId,
+                                  traceId: widget.node.traceId,
+                                )
+                                .where(
+                                  (span) =>
+                                      !widget.ancestorSpanKeys.contains(
+                                        SpanCollection._spanKey(span),
+                                      ) &&
+                                      SpanCollection._spanKey(span) !=
+                                          SpanCollection._spanKey(widget.node),
+                                )
                                 .isNotEmpty)
                             ? Icon(
                                 expanded
@@ -579,6 +603,11 @@ class _SpanTreeNodeViewer extends State<SpanTreeNodeViewer> {
                 child: TraceViewer(
                   spans: widget.spans,
                   filterParent: node.spanId,
+                  filterTraceId: node.traceId,
+                  ancestorSpanKeys: {
+                    ...widget.ancestorSpanKeys,
+                    SpanCollection._spanKey(node),
+                  },
                   depth: widget.depth + 1,
                 ),
               ),
@@ -1346,6 +1375,95 @@ class _LiveMetricsViewer extends State<LiveMetricsViewer> {
   }
 }
 
+bool _matchesQuery(Span span, String query) {
+  if (query.isEmpty) {
+    return true;
+  }
+
+  if (span.name.toLowerCase().contains(query)) {
+    return true;
+  }
+  if (span.traceId.toLowerCase().contains(query)) {
+    return true;
+  }
+  if (span.spanId.toLowerCase().contains(query)) {
+    return true;
+  }
+  if ((span.parentSpanId ?? "").toLowerCase().contains(query)) {
+    return true;
+  }
+  if ((span.status?.message ?? "").toLowerCase().contains(query)) {
+    return true;
+  }
+
+  for (final attribute in span.attributes) {
+    if (attribute.key.toLowerCase().contains(query)) {
+      return true;
+    }
+    if ("${attribute.value}".toLowerCase().contains(query)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/// Select matching spans and their ancestors/descendants without following cycles.
+SpanCollection filterTraceSpans(SpanCollection spans, String rawQuery) {
+  final query = rawQuery.trim().toLowerCase();
+  if (query.isEmpty) {
+    return spans;
+  }
+
+  final filteredSpans = SpanCollection();
+  final spansByKey = <String, Span>{};
+  final childrenByKey = <String, List<Span>>{};
+
+  for (final span in spans) {
+    spansByKey[SpanCollection._spanKey(span)] = span;
+    final parentSpanId = span.parentSpanId;
+    if (parentSpanId == null) {
+      continue;
+    }
+    childrenByKey
+        .putIfAbsent("${span.traceId}/$parentSpanId", () => <Span>[])
+        .add(span);
+  }
+
+  final visitedAncestors = <String>{};
+  final visitedDescendants = <String>{};
+  for (final span in spans) {
+    if (!_matchesQuery(span, query)) {
+      continue;
+    }
+
+    Span? current = span;
+    while (current != null &&
+        visitedAncestors.add(SpanCollection._spanKey(current))) {
+      filteredSpans.add(current);
+      final parentSpanId = current.parentSpanId;
+      if (parentSpanId == null) {
+        break;
+      }
+      current = spansByKey["${current.traceId}/$parentSpanId"];
+    }
+    // Keep this separate from ancestor visitation: a matched ancestor's other
+    // descendants still belong in the result. Use a stack for deep valid trees.
+    final pending = <Span>[span];
+    while (pending.isNotEmpty) {
+      final descendant = pending.removeLast();
+      final key = SpanCollection._spanKey(descendant);
+      if (!visitedDescendants.add(key)) {
+        continue;
+      }
+      filteredSpans.add(descendant);
+      pending.addAll((childrenByKey[key] ?? const <Span>[]).reversed);
+    }
+  }
+
+  return filteredSpans;
+}
+
 class LiveTraceViewer extends StatefulWidget {
   const LiveTraceViewer({
     super.key,
@@ -1425,98 +1543,16 @@ class _LiveTraceViewerState extends State<LiveTraceViewer> {
     return dirty;
   }
 
-  String _spanKey(Span span) => "${span.traceId}/${span.spanId}";
-
-  bool _matchesQuery(Span span, String query) {
-    if (query.isEmpty) {
-      return true;
-    }
-
-    if (span.name.toLowerCase().contains(query)) {
-      return true;
-    }
-    if (span.traceId.toLowerCase().contains(query)) {
-      return true;
-    }
-    if (span.spanId.toLowerCase().contains(query)) {
-      return true;
-    }
-    if ((span.parentSpanId ?? "").toLowerCase().contains(query)) {
-      return true;
-    }
-    if ((span.status?.message ?? "").toLowerCase().contains(query)) {
-      return true;
-    }
-
-    for (final attribute in span.attributes) {
-      if (attribute.key.toLowerCase().contains(query)) {
-        return true;
-      }
-      if ("${attribute.value}".toLowerCase().contains(query)) {
-        return true;
-      }
-    }
-
-    return false;
-  }
-
-  void _addDescendants(
-    Span span,
-    SpanCollection filteredSpans,
-    Map<String, List<Span>> childrenByKey,
-  ) {
-    filteredSpans.add(span);
-    for (final child in childrenByKey[_spanKey(span)] ?? const <Span>[]) {
-      _addDescendants(child, filteredSpans, childrenByKey);
-    }
-  }
-
-  SpanCollection _visibleSpans() {
-    final query = widget.searchQuery.trim().toLowerCase();
-    if (query.isEmpty) {
-      return spans;
-    }
-
-    final filteredSpans = SpanCollection();
-    final spansByKey = <String, Span>{};
-    final childrenByKey = <String, List<Span>>{};
-
-    for (final span in spans) {
-      spansByKey[_spanKey(span)] = span;
-      final parentSpanId = span.parentSpanId;
-      if (parentSpanId == null) {
-        continue;
-      }
-      childrenByKey
-          .putIfAbsent("${span.traceId}/$parentSpanId", () => <Span>[])
-          .add(span);
-    }
-
-    for (final span in spans) {
-      if (!_matchesQuery(span, query)) {
-        continue;
-      }
-
-      Span? current = span;
-      while (current != null) {
-        filteredSpans.add(current);
-        final parentSpanId = current.parentSpanId;
-        if (parentSpanId == null) {
-          break;
-        }
-        current = spansByKey["${current.traceId}/$parentSpanId"];
-      }
-      _addDescendants(span, filteredSpans, childrenByKey);
-    }
-
-    return filteredSpans;
-  }
-
   @override
   Widget build(BuildContext context) {
     return SelectionArea(
       child: ListView(
-        children: [TraceViewer(spans: _visibleSpans(), depth: 1)],
+        children: [
+          TraceViewer(
+            spans: filterTraceSpans(spans, widget.searchQuery),
+            depth: 1,
+          ),
+        ],
       ),
     );
   }
